@@ -22,6 +22,26 @@ BLANK_FILTER_LABEL = "(Blank)"
 CHART_DISPLAY_IMAGES = "Product images"
 CHART_DISPLAY_DOTS = "Brand dots"
 CHART_DISPLAY_OPTIONS = [CHART_DISPLAY_IMAGES, CHART_DISPLAY_DOTS]
+PRODUCT_IMAGE_SIZE = 52
+PRODUCT_IMAGE_LINKS = r"""
+<script>
+if (!window.wirelessChargerProductLinks) {
+    window.wirelessChargerProductLinks = true;
+    document.addEventListener("click", (event) => {
+        const image = event.target.closest?.(".product_image_marks image");
+        if (!image || event.button !== 0) return;
+
+        const description = image.getAttribute("aria-label") ?? "";
+        const link = description.split("\n").at(-1).replace(/^Product link: /, "");
+        if (!/^https?:\/\//i.test(link)) return;
+
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        window.open(link, "_blank", "noopener,noreferrer");
+    }, true);
+}
+</script>
+"""
 
 VALUE_WEIGHTS = {
     "simultaneous_device_count": 0.50,
@@ -481,6 +501,25 @@ def render_chart(df: pd.DataFrame, display_mode: str) -> None:
         labels = base.mark_text(dy=28, fontSize=10, opacity=0.55).encode(text="Brand:N")
         chart = dots + labels
     else:
+        min_price = float(chart_df["Plot Price Num"].min())
+        max_price = float(chart_df["Plot Price Num"].max())
+        padding = max((max_price - min_price) * 0.05, 0.5)
+        price_domain = [max(0, min_price - padding), max_price + padding]
+        initial_span = price_domain[1] - price_domain[0]
+        image_size = alt.ExprRef(
+            expr=f"{PRODUCT_IMAGE_SIZE} * {initial_span} / max(0.000001, span(domain('x')))"
+        )
+        positions = positions.encode(
+            x=alt.X(
+                "Plot Price Num:Q",
+                title="Price",
+                scale=alt.Scale(domain=price_domain, nice=False, zero=False),
+                axis=alt.Axis(format="$,.0f"),
+            )
+        )
+        chart_df["_image_description"] = (
+            "Product: " + chart_df["Product Label"] + "\nProduct link: " + chart_df["Link"].map(clean_text)
+        )
         image_hover = alt.selection_point(
             name="image_hover",
             fields=["_image_row"],
@@ -490,18 +529,20 @@ def render_chart(df: pd.DataFrame, display_mode: str) -> None:
             empty=False,
         )
         image = (
-            base.mark_image(width=52, height=52, aspect=False)
-            .encode(url="Image URL:N")
+            positions.mark_image(width=image_size, height=image_size, aspect=False, clip=True, cursor="pointer")
+            .encode(url="Image URL:N", description="_image_description:N", tooltip=tooltip)
             .add_params(image_hover)
+            .properties(name="product_image")
         )
         # The foreground image is visual only so the original image receives tooltip and click events.
         hovered_image = (
-            positions.mark_image(width=52, height=52, aspect=False, aria=False)
+            positions.mark_image(width=image_size, height=image_size, aspect=False, aria=False, clip=True)
             .encode(url="Image URL:N")
             .transform_filter(image_hover)
             .properties(name="hovered_product_image")
         )
         chart = image + hovered_image
+        st.html(PRODUCT_IMAGE_LINKS, unsafe_allow_javascript=True)
 
     chart = chart.properties(height=620).interactive()
     st.altair_chart(chart, use_container_width=True)
