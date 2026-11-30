@@ -455,6 +455,8 @@ def render_chart(df: pd.DataFrame, display_mode: str) -> None:
         st.info("No products match the current filters.")
         return
     chart_df = add_plot_jitter(chart_df)
+    if display_mode != CHART_DISPLAY_DOTS:
+        chart_df["_image_row"] = range(len(chart_df))
 
     tooltip = [
         alt.Tooltip("Product Label:N", title="Product"),
@@ -481,7 +483,27 @@ def render_chart(df: pd.DataFrame, display_mode: str) -> None:
         tooltip=tooltip,
         href="Link:N",
     )
-    image = base.mark_image(width=52, height=52, aspect=False).encode(url="Image URL:N")
+    image_hover = alt.selection_point(
+        name="image_hover",
+        fields=["_image_row"],
+        on="pointerover",
+        clear="pointerout",
+        toggle=False,
+    )
+    image = (
+        base.mark_image(width=52, height=52, aspect=False)
+        .add_params(image_hover)
+        .transform_calculate(
+            # Draw the hovered image last, keeping the other images in their original order.
+            _image_draw_order=(
+                f"vlSelectionTest('image_hover_store', datum) ? {len(chart_df)} : datum._image_row"
+            ),
+        )
+        .encode(
+            url="Image URL:N",
+            order=alt.Order("_image_draw_order:Q", sort="ascending"),
+        )
+    )
     dots = base.mark_circle(size=180, opacity=0.75).encode(color=alt.Color("Brand:N", legend=None))
     labels = base.mark_text(dy=28, fontSize=10, opacity=0.55).encode(text="Brand:N")
 
