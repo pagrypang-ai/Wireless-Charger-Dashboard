@@ -423,12 +423,6 @@ def default_filter_values(column: str) -> list[str] | None:
     return None
 
 
-def chart_layers_for_mode(display_mode: str) -> tuple[str, ...]:
-    if display_mode == CHART_DISPLAY_DOTS:
-        return ("dots", "labels")
-    return ("image",)
-
-
 def select_chart_display_mode() -> str:
     return st.sidebar.radio("Chart Display", CHART_DISPLAY_OPTIONS, index=0, horizontal=True)
 
@@ -473,45 +467,42 @@ def render_chart(df: pd.DataFrame, display_mode: str) -> None:
         alt.Tooltip("Magnetic or not:N"),
     ]
 
-    base = alt.Chart(chart_df).encode(
+    positions = alt.Chart(chart_df).encode(
         x=alt.X("Plot Price Num:Q", title="Price", scale=alt.Scale(zero=False), axis=alt.Axis(format="$,.0f")),
         y=alt.Y(
             "Plot Product Value:Q",
             title="Simultaneous charging devices + iPhone max charging power",
             scale=alt.Scale(zero=False),
         ),
-        tooltip=tooltip,
-        href="Link:N",
     )
-    image_hover = alt.selection_point(
-        name="image_hover",
-        fields=["_image_row"],
-        on="pointerover",
-        clear="pointerout",
-        toggle=False,
-    )
-    image = (
-        base.mark_image(width=52, height=52, aspect=False)
-        .add_params(image_hover)
-        .transform_calculate(
-            # Draw the hovered image last, keeping the other images in their original order.
-            _image_draw_order=(
-                f"vlSelectionTest('image_hover_store', datum) ? {len(chart_df)} : datum._image_row"
-            ),
+    base = positions.encode(tooltip=tooltip, href="Link:N")
+    if display_mode == CHART_DISPLAY_DOTS:
+        dots = base.mark_circle(size=180, opacity=0.75).encode(color=alt.Color("Brand:N", legend=None))
+        labels = base.mark_text(dy=28, fontSize=10, opacity=0.55).encode(text="Brand:N")
+        chart = dots + labels
+    else:
+        image_hover = alt.selection_point(
+            name="image_hover",
+            fields=["_image_row"],
+            on="pointermove",
+            clear="pointerout",
+            toggle=False,
+            empty=False,
         )
-        .encode(
-            url="Image URL:N",
-            order=alt.Order("_image_draw_order:Q", sort="ascending"),
+        image = (
+            base.mark_image(width=52, height=52, aspect=False)
+            .encode(url="Image URL:N")
+            .add_params(image_hover)
         )
-    )
-    dots = base.mark_circle(size=180, opacity=0.75).encode(color=alt.Color("Brand:N", legend=None))
-    labels = base.mark_text(dy=28, fontSize=10, opacity=0.55).encode(text="Brand:N")
+        # The foreground image is visual only so the original image receives tooltip and click events.
+        hovered_image = (
+            positions.mark_image(width=52, height=52, aspect=False, aria=False)
+            .encode(url="Image URL:N")
+            .transform_filter(image_hover)
+            .properties(name="hovered_product_image")
+        )
+        chart = image + hovered_image
 
-    layer_map = {"image": image, "dots": dots, "labels": labels}
-    layers = [layer_map[name] for name in chart_layers_for_mode(display_mode)]
-    chart = layers[0]
-    for layer in layers[1:]:
-        chart = chart + layer
     chart = chart.properties(height=620).interactive()
     st.altair_chart(chart, use_container_width=True)
 
