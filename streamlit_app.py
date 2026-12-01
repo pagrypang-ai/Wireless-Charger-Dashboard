@@ -5,7 +5,6 @@ import math
 import os
 from pathlib import Path
 import re
-from urllib.parse import parse_qs, urlsplit
 
 import altair as alt
 import pandas as pd
@@ -18,7 +17,10 @@ APP_TITLE = "Wireless Charger Price-Value Matrix"
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_CSV = BASE_DIR / "sample_wireless_charger_products.csv"
 GOOGLE_SHEET_SECRET = "GOOGLE_SHEET_CSV_URL"
-GOOGLE_SHEET_LINK_SECRET = "GOOGLE_SHEET_URL"
+SOURCE_GOOGLE_SHEET_URL = (
+    "https://docs.google.com/spreadsheets/d/1AAwIUKnnun3TpPmGO424vvCRy1pWD6F1BfObHqPUMiw"
+    "/edit?gid=2122878778#gid=2122878778"
+)
 DATE_COLUMN_RE = re.compile(r"(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}/\d{1,2}/(?:\d{2}|\d{4}))")
 CHANGE_LABELS = {"add": "Add", "unavailable": "Unavailable"}
 BLANK_FILTER_LABEL = "(Blank)"
@@ -390,23 +392,6 @@ def get_google_sheet_setting(key: str) -> str:
     return clean_text(secret_url or os.getenv(key, ""))
 
 
-def google_sheet_browser_url(url: str) -> str:
-    parsed = urlsplit(url)
-    if parsed.scheme != "https" or parsed.netloc.lower() != "docs.google.com":
-        return ""
-
-    sheet = re.match(r"^/spreadsheets/d/(e/)?([A-Za-z0-9_-]+)(?:/|$)", parsed.path)
-    if not sheet:
-        return ""
-
-    gid = (parse_qs(parsed.fragment).get("gid") or parse_qs(parsed.query).get("gid") or [""])[0]
-    has_gid = re.fullmatch(r"\d+", gid) is not None
-    base = f"https://docs.google.com{sheet.group(0).rstrip('/')}"
-    if sheet.group(1):
-        return f"{base}/pubhtml?gid={gid}" if has_gid else f"{base}/pubhtml"
-    return f"{base}/edit#gid={gid}" if has_gid else f"{base}/edit"
-
-
 def normalize_google_sheet_url(url: str) -> str:
     clean_url = clean_text(url)
     if "docs.google.com/spreadsheets" not in clean_url:
@@ -591,10 +576,7 @@ def main() -> None:
     st.caption("Revised prototype: simultaneous charging capacity is separated from supported device compatibility.")
 
     sheet_url = get_google_sheet_setting(GOOGLE_SHEET_SECRET)
-    source_link = google_sheet_browser_url(get_google_sheet_setting(GOOGLE_SHEET_LINK_SECRET))
-    source_link = source_link or google_sheet_browser_url(sheet_url)
-    if source_link:
-        st.sidebar.link_button("Open source Google Sheet", source_link)
+    st.sidebar.link_button("Open source Google Sheet", SOURCE_GOOGLE_SHEET_URL)
 
     uploaded_file = st.sidebar.file_uploader("Upload CSV", type=["csv"])
     raw_df, source = load_data(uploaded_file, sheet_url)
