@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import re
+from urllib.parse import parse_qs, urlsplit
 
 import altair as alt
 import pandas as pd
@@ -17,7 +18,9 @@ APP_TITLE = "Wireless Charger Price-Value Matrix"
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_CSV = BASE_DIR / "sample_wireless_charger_products.csv"
 GOOGLE_SHEET_SECRET = "GOOGLE_SHEET_CSV_URL"
-DATE_COLUMN_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+GOOGLE_SHEET_LINK_SECRET = "GOOGLE_SHEET_URL"
+DATE_COLUMN_RE = re.compile(r"(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}/\d{1,2}/(?:\d{2}|\d{4}))")
+CHANGE_LABELS = {"add": "Add", "unavailable": "Unavailable"}
 BLANK_FILTER_LABEL = "(Blank)"
 CHART_DISPLAY_IMAGES = "Product images"
 CHART_DISPLAY_DOTS = "Brand dots"
@@ -155,6 +158,10 @@ def looks_like_url(value) -> bool:
 
 def canonical_column_name(column) -> str:
     text = clean_text(column)
+    if DATE_COLUMN_RE.fullmatch(text):
+        parsed = pd.to_datetime(text, errors="coerce")
+        if pd.notna(parsed):
+            return parsed.date().isoformat()
     return RENAME_MAP.get(text) or COLUMN_ALIASES.get(header_key(text), text)
 
 
@@ -178,8 +185,20 @@ def normalize_input_columns(raw_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def detect_date_columns(df: pd.DataFrame) -> list[str]:
-    date_columns = [str(column) for column in df.columns if DATE_COLUMN_RE.match(str(column))]
-    return sorted(date_columns, key=lambda column: pd.to_datetime(column))
+    return sorted(
+        column for column in df.columns
+        if isinstance(column, str)
+        and re.fullmatch(r"\d{4}-\d{2}-\d{2}", column)
+        and pd.notna(pd.to_datetime(column, errors="coerce"))
+    )
+
+
+def filter_changes_on_date(df: pd.DataFrame, change_date: str | None) -> pd.DataFrame:
+    if change_date is None:
+        return df
+
+    events = df[change_date].map(lambda value: CHANGE_LABELS.get(clean_text(value).casefold()))
+    return df.loc[events.notna()].assign(**{"Change on Selected Date": events.dropna()})
 
 
 def availability_on_query_date(row: pd.Series, query_date, date_columns: list[str]) -> str:
@@ -362,13 +381,30 @@ def read_csv(path_or_file) -> pd.DataFrame:
     return pd.read_csv(path_or_file, dtype=str, keep_default_na=False)
 
 
-def get_google_sheet_csv_url() -> str:
+def get_google_sheet_setting(key: str) -> str:
     secret_url = ""
     try:
-        secret_url = st.secrets.get(GOOGLE_SHEET_SECRET, "")
+        secret_url = st.secrets.get(key, "")
     except (FileNotFoundError, KeyError):
         secret_url = ""
-    return clean_text(secret_url or os.getenv(GOOGLE_SHEET_SECRET, ""))
+    return clean_text(secret_url or os.getenv(key, ""))
+
+
+def google_sheet_browser_url(url: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.netloc.lower() != "docs.google.com":
+        return ""
+
+    sheet = re.match(r"^/spreadsheets/d/(e/)?([A-Za-z0-9_-]+)(?:/|$)", parsed.path)
+    if not sheet:
+        return ""
+
+    gid = (parse_qs(parsed.fragment).get("gid") or parse_qs(parsed.query).get("gid") or [""])[0]
+    has_gid = re.fullmatch(r"\d+", gid) is not None
+    base = f"https://docs.google.com{sheet.group(0).rstrip('/')}"
+    if sheet.group(1):
+        return f"{base}/pubhtml?gid={gid}" if has_gid else f"{base}/pubhtml"
+    return f"{base}/edit#gid={gid}" if has_gid else f"{base}/edit"
 
 
 def normalize_google_sheet_url(url: str) -> str:
@@ -386,11 +422,11 @@ def normalize_google_sheet_url(url: str) -> str:
     return f"https://docs.google.com/spreadsheets/d/{sheet_id_match.group(1)}/export?format=csv&gid={gid}"
 
 
-def load_data(uploaded_file) -> tuple[pd.DataFrame, str]:
+def load_data(uploaded_file, sheet_url: str) -> tuple[pd.DataFrame, str]:
     if uploaded_file is not None:
         return read_csv(uploaded_file), "Uploaded CSV"
 
-    google_sheet_url = normalize_google_sheet_url(get_google_sheet_csv_url())
+    google_sheet_url = normalize_google_sheet_url(sheet_url)
     if google_sheet_url:
         return read_csv(google_sheet_url), "Google Sheets"
 
@@ -486,6 +522,8 @@ def render_chart(df: pd.DataFrame, display_mode: str) -> None:
         alt.Tooltip("Adapter included:N"),
         alt.Tooltip("Magnetic or not:N"),
     ]
+    if "Change on Selected Date" in chart_df:
+        tooltip.append(alt.Tooltip("Change on Selected Date:N"))
 
     positions = alt.Chart(chart_df).encode(
         x=alt.X("Plot Price Num:Q", title="Price", scale=alt.Scale(zero=False), axis=alt.Axis(format="$,.0f")),
@@ -552,8 +590,14 @@ def main() -> None:
     st.title(APP_TITLE)
     st.caption("Revised prototype: simultaneous charging capacity is separated from supported device compatibility.")
 
+    sheet_url = get_google_sheet_setting(GOOGLE_SHEET_SECRET)
+    source_link = google_sheet_browser_url(get_google_sheet_setting(GOOGLE_SHEET_LINK_SECRET))
+    source_link = source_link or google_sheet_browser_url(sheet_url)
+    if source_link:
+        st.sidebar.link_button("Open source Google Sheet", source_link)
+
     uploaded_file = st.sidebar.file_uploader("Upload CSV", type=["csv"])
-    raw_df, source = load_data(uploaded_file)
+    raw_df, source = load_data(uploaded_file, sheet_url)
     df = normalize_columns(raw_df)
 
     st.sidebar.caption(f"Data source: {source}")
@@ -562,11 +606,18 @@ def main() -> None:
     date_columns = detect_date_columns(df)
     if date_columns:
         query_date = st.sidebar.selectbox("Query Date", date_columns, index=len(date_columns) - 1)
+        change_date = st.sidebar.selectbox(
+            "Changes on Date",
+            [None, *reversed(date_columns)],
+            format_func=lambda value: "All products" if value is None else value,
+            help="Show products marked Add or Unavailable in the selected date column.",
+        )
         df = add_availability_column(df, query_date)
     else:
+        change_date = None
         df["Availability on Query Date"] = "Available"
 
-    filtered = df.copy()
+    filtered = filter_changes_on_date(df, change_date)
     for label, column in [
         ("Channels", "Platform"),
         ("Availability on Query Date", "Availability on Query Date"),
