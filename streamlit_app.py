@@ -66,6 +66,10 @@ COLUMN_ALIASES = {
     "channels": "Platform",
     "platform": "Platform",
     "retailer": "Platform",
+    "model number": "Model Number",
+    "model": "Model Number",
+    "sku": "SKU",
+    "asin": "ASIN",
     "url of image": "Image URL",
     "image url": "Image URL",
     "product image": "Image URL",
@@ -465,7 +469,7 @@ def default_filter_values(column: str) -> list[str] | None:
 
 
 def select_chart_display_mode() -> str:
-    return st.sidebar.radio("Chart Display", CHART_DISPLAY_OPTIONS, index=0, horizontal=True)
+    return st.sidebar.radio("Chart Display", CHART_DISPLAY_OPTIONS, index=0, horizontal=True, key="matrix_display_mode")
 
 
 def money(value) -> str:
@@ -571,28 +575,229 @@ def render_chart(df: pd.DataFrame, display_mode: str) -> None:
     st.altair_chart(chart, use_container_width=True)
 
 
+def snapshot_label(series: pd.Series) -> pd.Series:
+    labels = series.fillna("").astype(str).str.replace(r"\s+", " ", regex=True).str.strip()
+    labels = labels.mask(labels.eq(""), "Unknown")
+    canonical = {}
+    for label in labels.value_counts().index:
+        canonical.setdefault(label.casefold(), label)
+    return labels.str.casefold().map(canonical)
+
+
+def build_shelf_snapshot(channel: pd.DataFrame, date_columns: list[str]) -> dict:
+    channel = channel.copy()
+    raw_brands = channel["Brand"]
+    channel["Brand"] = snapshot_label(raw_brands)
+    fulfillment = channel["Pickup or Not"].map(clean_text).str.casefold()
+    channel["Fulfillment"] = "Unknown"
+    channel.loc[fulfillment.str.contains("online"), "Fulfillment"] = "Online"
+    channel.loc[fulfillment.str.contains("pickup"), "Fulfillment"] = "Pickup"
+    available = channel.loc[channel["Availability on Query Date"].eq("Available")].copy()
+    valid_prices = (available["Price Num"] > 0) & (available["Was Price Num"] > 0)
+    available["Discounted SKUs"] = valid_prices & (available["Was Price Num"] > available["Price Num"])
+    by_brand = available["Brand"].value_counts()
+    brand_counts = by_brand.head(10).rename("Available SKUs").rename_axis("Brand").reset_index()
+    if len(by_brand) > 10:
+        brand_counts.loc[len(brand_counts)] = ["Other brands", int(by_brand.iloc[10:].sum())]
+
+    major = available["Brand"].where(available["Brand"].isin(by_brand.head(8).index), "Other brands")
+    pickup = available.groupby([major, "Fulfillment"]).size().reset_index(name="SKUs")
+    discounts = available.groupby("Brand").agg(
+        **{"Available SKUs": ("Brand", "size"), "Discounted SKUs": ("Discounted SKUs", "sum")}
+    ).reset_index()
+    discounts = (
+        discounts.loc[discounts["Discounted SKUs"].gt(0)]
+        .sort_values(["Discounted SKUs", "Available SKUs", "Brand"], ascending=[False, False, True])
+        .head(10)
+    )
+    discounts["Discount Rate"] = discounts["Discounted SKUs"] / discounts["Available SKUs"]
+
+    entrants = pd.DataFrame()
+    add_date = None
+    for column in sorted(date_columns, reverse=True):
+        events = channel[column].fillna("").str.casefold()
+        added = channel[events.str.contains("add") & ~events.str.contains("unavailable")].copy()
+        if added.empty:
+            continue
+        add_date = column
+        products = pd.Series("", index=added.index)
+        for field in ("Model Number", "SKU", "ASIN", "Product Label"):
+            if field in added:
+                products = products.mask(products.eq(""), added[field].fillna("").astype(str).str.strip())
+        added["Product"] = products
+        entrants = added.groupby("Brand").agg(
+            **{"New SKUs": ("Product", "size"), "Models / Products": ("Product", lambda values: ", ".join(dict.fromkeys(values)))}
+        ).reset_index().sort_values(["New SKUs", "Brand"], ascending=[False, True])
+        break
+
+    model = channel.get("Model Number", pd.Series("", index=channel.index)).map(clean_text)
+    product_id = model.mask(model.eq(""), channel["Link"].map(clean_text).str.rstrip("/"))
+    duplicate_count = int(channel.assign(product_id=product_id).loc[product_id.ne("")].duplicated(["Brand", "product_id"]).sum())
+    quality_checks = [
+        (raw_brands.map(clean_text).nunique() - channel["Brand"].nunique(), "brand name variants standardized"),
+        (model.eq("").sum(), "rows without a model number"),
+        (duplicate_count, "duplicate brand/product rows"),
+        (channel["Price Num"].isna().sum(), "rows without a current price"),
+        (channel["Was Price Num"].isna().sum(), "rows without an original price"),
+        (
+            ((channel["Price Num"] <= 0) | (channel["Was Price Num"] <= 0) | (channel["Was Price Num"] < channel["Price Num"])).sum(),
+            "rows with nonpositive prices or was price below current price",
+        ),
+    ]
+    return {
+        "total": len(channel),
+        "available": len(available),
+        "pickup_count": int(available["Fulfillment"].eq("Pickup").sum()),
+        "online_count": int(available["Fulfillment"].eq("Online").sum()),
+        "leaders": by_brand.head(3),
+        "brands": brand_counts,
+        "pickup": pickup,
+        "discounts": discounts,
+        "entrants": entrants,
+        "add_date": add_date,
+        "quality": "; ".join(f"{count} {label}" for count, label in quality_checks if count > 0),
+    }
+
+
+def render_shelf_snapshot(df: pd.DataFrame, date_columns: list[str], source_label: str) -> None:
+    st.info(f"Source: {source_label}. Rows loaded: {len(df):,}. Date columns detected: {len(date_columns):,}.")
+    if df.empty:
+        st.warning("No product rows to summarize.")
+        return
+
+    platforms = snapshot_label(df["Platform"])
+    selected = st.selectbox("Platform", sorted(platforms.unique(), key=str.casefold))
+    channel = df.loc[platforms.eq(selected)]
+    snapshot = build_shelf_snapshot(channel, date_columns)
+    latest = max(date_columns, default=None)
+    total, available, pickup_count = (snapshot[key] for key in ("total", "available", "pickup_count"))
+    coverage = pickup_count / available if available else None
+    discounts = snapshot["discounts"]
+    entrants = snapshot["entrants"]
+    leaders = ", ".join(f"{brand} ({count})" for brand, count in snapshot["leaders"].items())
+    discount_leaders = ", ".join(
+        f"{brand} ({count})"
+        for brand, count in discounts[["Brand", "Discounted SKUs"]].head(3).itertuples(index=False, name=None)
+    )
+    st.subheader("Insight Summary")
+    insights = st.columns(3)
+    insights[0].info(f"Available shelf leaders: {leaders}." if leaders else "No available SKUs.")
+    insights[1].info(
+        f"Pickup: {pickup_count:,} of {available:,} available SKUs ({coverage:.1%}). "
+        f"Online: {snapshot['online_count']:,}."
+        if available else "No available SKUs to measure fulfillment."
+    )
+    insights[2].info(
+        (f"Discount leaders: {discount_leaders}." if discount_leaders else "No recorded price drops.")
+        + (f" Latest additions: {entrants['New SKUs'].sum():,} SKU(s) on {snapshot['add_date']}." if not entrants.empty else " No recorded additions.")
+    )
+
+    kpis = (
+        ("Total SKUs", f"{total:,}"),
+        ("Available SKUs", f"{available:,}"),
+        ("Pickup SKUs", f"{pickup_count:,}"),
+        ("Pickup Coverage", f"{coverage:.1%}" if coverage is not None else "N/A"),
+        ("Unavailable SKUs", f"{total - available:,}"),
+        ("Latest Tracking Date", latest or "N/A"),
+    )
+    for col, (label, value) in zip(st.columns(len(kpis)), kpis):
+        col.metric(label, value)
+    if latest is None:
+        st.caption("No tracking date columns. Products are treated as available, as in the matrix.")
+
+    st.subheader("Brand Shelf Presence")
+    brands = snapshot["brands"]
+    if brands.empty:
+        st.warning("No available SKUs for this platform.")
+    else:
+        st.altair_chart(
+            alt.Chart(brands).mark_bar(color="#2563EB").encode(
+                x="Available SKUs:Q", y=alt.Y("Brand:N", sort=brands["Brand"].tolist()),
+                tooltip=["Brand:N", "Available SKUs:Q"],
+            ).properties(height=max(180, len(brands) * 27)),
+            use_container_width=True,
+        )
+
+    col1, col2 = st.columns(2)
+    with col1:
+        st.subheader("Pickup Coverage")
+        pickup = snapshot["pickup"]
+        if pickup.empty:
+            st.caption("No available SKUs to measure pickup coverage.")
+        else:
+            st.altair_chart(
+                alt.Chart(pickup).mark_bar().encode(
+                    x=alt.X("sum(SKUs):Q", title="SKUs"), y=alt.Y("Brand:N", sort="-x"),
+                    color=alt.Color("Fulfillment:N", scale=alt.Scale(
+                        domain=["Pickup", "Online", "Unknown"], range=["#0F766E", "#F59E0B", "#667085"],
+                    )),
+                    tooltip=["Brand:N", "Fulfillment:N", alt.Tooltip("sum(SKUs):Q", title="SKUs")],
+                ).properties(height=280),
+                use_container_width=True,
+            )
+    with col2:
+        st.subheader("Price Drop Signal")
+        if discounts.empty:
+            st.caption("No discounted SKUs detected.")
+        else:
+            st.altair_chart(
+                alt.Chart(discounts).mark_bar(color="#DC2626").encode(
+                    x="Discounted SKUs:Q", y=alt.Y("Brand:N", sort="-x"),
+                    tooltip=["Brand:N", "Available SKUs:Q", "Discounted SKUs:Q", alt.Tooltip("Discount Rate:Q", format=".0%")],
+                ).properties(height=280),
+                use_container_width=True,
+            )
+
+    st.subheader("New Entrants")
+    if entrants.empty:
+        st.caption("No new brands or products detected.")
+    else:
+        st.caption(f"Most recent add activity for this platform: {snapshot['add_date']}.")
+        st.dataframe(entrants, use_container_width=True, hide_index=True)
+    st.caption(f"Data quality: {snapshot['quality'] or 'No major issues detected.'}")
+
+
 def main() -> None:
-    st.title(APP_TITLE)
-    st.caption("Revised prototype: simultaneous charging capacity is separated from supported device compatibility.")
+    page = st.sidebar.radio("Page", ["Product Value Matrix", "Shelf Snapshot"])
+    is_snapshot = page == "Shelf Snapshot"
+    st.title(page if is_snapshot else APP_TITLE)
+    if not is_snapshot:
+        st.caption("Revised prototype: simultaneous charging capacity is separated from supported device compatibility.")
 
     sheet_url = get_google_sheet_setting(GOOGLE_SHEET_SECRET)
     st.sidebar.link_button("Open source Google Sheet", SOURCE_GOOGLE_SHEET_URL)
 
     uploaded_file = st.sidebar.file_uploader("Upload CSV", type=["csv"])
     raw_df, source = load_data(uploaded_file, sheet_url)
-    df = normalize_columns(raw_df)
-
     st.sidebar.caption(f"Data source: {source}")
-    chart_display_mode = select_chart_display_mode()
+    if is_snapshot:
+        # Keep matrix controls' values while the widgets are not rendered.
+        for key in list(st.session_state):
+            if key.startswith(("matrix_", "filter_")):
+                st.session_state[key] = st.session_state[key]
+        if raw_df.empty:
+            st.warning("No product rows to summarize.")
+            return
+        df = normalize_columns(raw_df)
+        date_columns = detect_date_columns(df)
+        if date_columns:
+            df = add_availability_column(df, date_columns[-1])
+        else:
+            df["Availability on Query Date"] = "Available"
+        render_shelf_snapshot(df, date_columns, source)
+        return
 
+    df = normalize_columns(raw_df)
+    chart_display_mode = select_chart_display_mode()
     date_columns = detect_date_columns(df)
     if date_columns:
-        query_date = st.sidebar.selectbox("Query Date", date_columns, index=len(date_columns) - 1)
+        query_date = st.sidebar.selectbox("Query Date", date_columns, index=len(date_columns) - 1, key="matrix_query_date")
         change_date = st.sidebar.selectbox(
             "Changes on Date",
             [None, *reversed(date_columns)],
             format_func=lambda value: "All products" if value is None else value,
             help="Show products marked Add or Unavailable in the selected date column.",
+            key="matrix_change_date",
         )
         df = add_availability_column(df, query_date)
     else:
